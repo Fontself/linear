@@ -1,0 +1,15 @@
+# Runtime import state — do not commit
+.env
+import-progress.json
+.attachment-cache.json
+
+# Debug / scratch scripts
+debug-*.mjs
+test-*.mjs
+test-*.ts
+debug-*.ts
+exampleReplace.js
+
+# Scratch test files in importers
+src/importers/trelloJson/exampleReplace.js
+src/importers/trelloJson/test-trello-api.ts

@@ -1,10 +1,11 @@
 /* eslint-disable no-console */
 import { LinearClient } from "@linear/sdk";
 import chalk from "chalk";
-import { Presets, SingleBar } from "cli-progress";
 import { format } from "date-fns";
 import inquirer from "inquirer";
 import uniq from "lodash/uniq.js";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 import ora from "ora";
 import { handleLabels } from "./helpers/labelManager.ts";
 import type { Comment, Importer, ImportResult } from "./types.ts";
@@ -40,7 +41,9 @@ const defaultStateColors: Record<IssueStatus, string> = {
  */
 export const importIssues = async (apiKey: string, importer: Importer, apiUrl?: string): Promise<void> => {
   const client = new LinearClient({ apiKey, apiUrl });
+  console.info("Parsing import data...");
   const importData = await importer.import();
+  console.info(`  → ${importData.issues.length} issues, ${Object.keys(importData.labels).length} labels\n`);
 
   const viewerQuery = await client.viewer;
 
@@ -192,11 +195,13 @@ export const importIssues = async (apiKey: string, importer: Importer, apiUrl?: 
   const allWorkspaceLabels = await client.paginate(organization.labels, {});
 
   spinner.stop();
+  console.info(`Fetched ${allTeamLabels.length + allWorkspaceLabels.length} existing labels`);
   spinner = ora("Fetching workflow states").start();
 
   const workflowStates = await teamInfo?.states();
 
   spinner.stop();
+  console.info(`Fetched ${workflowStates?.nodes?.length ?? 0} workflow states`);
   spinner = ora("Updating labels").start();
 
   const projectId = importAnswers.targetProjectId;
@@ -224,15 +229,30 @@ export const importIssues = async (apiKey: string, importer: Importer, apiUrl?: 
   }
 
   spinner.stop();
-  const issuesProgressBar = new SingleBar({}, Presets.shades_classic);
-  issuesProgressBar.start(importData.issues.length, 0);
+  console.info(`Label mapping ready (${Object.keys(labelMapping).length} labels)\n`);
+
+  // Resume support: track which issues (by Trello URL) have already been created
+  const progressFile = resolvePath(process.cwd(), "import-progress.json");
+  const progress: Record<string, string> = existsSync(progressFile)
+    ? JSON.parse(readFileSync(progressFile, "utf-8"))
+    : {};
+  const resuming = Object.keys(progress).length > 0;
+  const total = importData.issues.length;
+  if (resuming) {
+    console.info(`Resuming: ${Object.keys(progress).length} issues already imported, skipping...\n`);
+  }
+
+  console.info(`Starting import of ${total} issues...\n`);
   let issueCursor = 0;
 
   // Create issues
   for (const issue of importData.issues) {
-    const issueDescription = issue.description
-      ? await replaceImagesInMarkdown(client, issue.description, importData.resourceURLSuffix)
-      : undefined;
+    // Skip replaceImagesInMarkdown when the issue has attachments — the attachment upload
+    // step handles URL replacement itself, and Trello image URLs require OAuth auth anyway.
+    const issueDescription =
+      issue.description && !issue.attachments?.length
+        ? await replaceImagesInMarkdown(client, issue.description, importData.resourceURLSuffix)
+        : issue.description;
 
     const description =
       importAnswers.includeComments && issue.comments
@@ -282,9 +302,16 @@ export const importIssues = async (apiKey: string, importer: Importer, apiUrl?: 
     const formattedDueDate = issue.dueDate ? format(issue.dueDate, "yyyy-MM-dd") : undefined;
 
     try {
+      // Skip issues already created in a previous run
+      if (issue.url && progress[issue.url]) {
+        issueCursor++;
+        console.info(`  [${issueCursor}/${total}] SKIP (already imported) — ${issue.title}`);
+        continue;
+      }
+
       const createdIssue = await createIssueWithRetries(client, {
         teamId,
-        projectId: projectId as unknown as string,
+        projectId: projectId ? (projectId as unknown as string) : undefined,
         title: issue.title,
         description,
         priority: issue.priority,
@@ -301,18 +328,82 @@ export const importIssues = async (apiKey: string, importer: Importer, apiUrl?: 
         await (await createdIssue.issue)?.archive();
       }
 
+      // Upload attachments then replace all Trello URLs with Linear asset URLs in one updateIssue.
+      // We always update the description wholesale so any broken embeds from createIssue are overwritten.
+      if (issue.attachments?.length) {
+        const linearIssue = await createdIssue.issue;
+        if (linearIssue) {
+          let updatedDescription = description ?? "";
+          let descriptionChanged = false;
+
+          for (const att of issue.attachments) {
+            try {
+              const size = att.data.length;
+              const upload = await client.fileUpload(att.mimeType, att.name, size);
+              if (!upload.success || !upload.uploadFile) {
+                continue;
+              }
+
+              const { uploadUrl, assetUrl, headers: uploadHeaders } = upload.uploadFile;
+              const headers: Record<string, string> = { "Content-Type": att.mimeType, "Content-Length": String(size) };
+              for (const h of uploadHeaders) {
+                headers[h.key] = h.value;
+              }
+
+              const putRes = await fetch(uploadUrl, {
+                method: "PUT",
+                headers,
+                body: att.data,
+                duplex: "half",
+              } as RequestInit);
+              if (!putRes.ok) {
+                continue;
+              }
+
+              const isImage = att.mimeType.startsWith("image/");
+              const replacement = isImage ? `![${att.name}](${assetUrl})` : `[${att.name}](${assetUrl})`;
+              const trelloUrlPattern = new RegExp(
+                `!?\\[${escapeRegex(att.name)}\\]\\(<?${escapeRegex(att.trelloUrl)}>?\\)`,
+                "g"
+              );
+              const newDescription = updatedDescription.replace(trelloUrlPattern, replacement);
+              if (newDescription !== updatedDescription) {
+                updatedDescription = newDescription;
+                descriptionChanged = true;
+              }
+            } catch {
+              // Skip failed uploads silently; don't abort the import
+            }
+          }
+
+          if (descriptionChanged) {
+            await client.updateIssue(linearIssue.id, { description: updatedDescription });
+          }
+        }
+      }
+
       issueCursor++;
-      issuesProgressBar.update(issueCursor);
+      const pct = Math.round((issueCursor / total) * 100);
+      console.info(`  [${issueCursor}/${total}] ${pct}% — ${issue.title}`);
+
+      // Persist progress so we can resume if interrupted
+      if (issue.url) {
+        const linearIssueForProgress = await createdIssue.issue;
+        if (linearIssueForProgress?.id) {
+          progress[issue.url] = linearIssueForProgress.id;
+          writeFileSync(progressFile, JSON.stringify(progress, null, 2));
+        }
+      }
     } catch (error) {
-      issuesProgressBar.stop();
+      console.error(`  ✗ Failed: ${issue.title} — ${error.message}`);
       throw error;
     }
   }
 
-  issuesProgressBar.stop();
-
-  console.info(chalk.green(`${importer.name} issues imported to your team: https://linear.app/team/${teamKey}/all`));
+  console.info(chalk.green(`✓ ${total} issues imported to your team: https://linear.app/team/${teamKey}/all`));
 };
+
+const escapeRegex = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Build comments into issue description
 const buildComments = async (
