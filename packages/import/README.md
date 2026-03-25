@@ -103,8 +103,58 @@ The following fields are supported:
 - `Description` - Trello markdown formatted description
 - `URL` - URL of Trello card
 - `Labels` - Added as a label
-- `Attachments` - Added as links in the description
+- `Attachments` - Downloaded from Trello and re-uploaded to Linear; URLs replaced in description
 - (Optional) `Comments` - Added in the description
+
+#### Non-interactive import (recommended)
+
+For large boards, use `run-trello-import.mjs` to bypass all interactive prompts.
+
+**Prerequisites:** build the SDK first:
+
+```bash
+cd packages/sdk && pnpm run build:sdk && cd ../..
+```
+
+**Setup:** create `packages/import/.env`:
+
+```
+LINEAR_API_KEY=lin_api_...
+TRELLO_API_KEY=...
+TRELLO_API_TOKEN=...
+LINEAR_TEAM_ID=FON                    # team key or UUID
+LINEAR_PROJECT_URL=https://linear.app/yourorg/project/project-name-slugid  # optional
+TRELLO_JSON_PATH=/path/to/board-export.json  # used by patch-trello-urls.mjs
+ATTACHMENT_CACHE_DIR=/path/to/attachments-cache  # used by patch-trello-urls.mjs
+MAP_LISTS_TO_STATUSES=true
+DISCARD_ARCHIVED_CARDS=false
+DISCARD_ARCHIVED_LISTS=false
+```
+
+Get Trello credentials at https://trello.com/app-key.
+
+**Run:**
+
+```bash
+cd packages/import
+
+# Preview (no data written)
+pnpm exec tsx run-trello-import.mjs /path/to/board-export.json --dry-run
+
+# Full import
+pnpm exec tsx run-trello-import.mjs /path/to/board-export.json
+```
+
+**Resume after interruption:** the script writes `import-progress.json` after each issue is created. Re-running will skip already-imported issues. Attachment files are cached in `attachments-cache/` next to the JSON export so they are not re-downloaded.
+
+**Patch existing issues:** if issues were created before attachment upload was working, use:
+
+```bash
+pnpm exec tsx patch-trello-urls.mjs --dry-run  # preview
+pnpm exec tsx patch-trello-urls.mjs            # apply
+```
+
+This script scans all issues in the target project for remaining Trello attachment URLs and replaces them with re-uploaded Linear asset URLs.
 
 ### Linear CSV
 
@@ -141,9 +191,11 @@ The following fields are supported:
 - `Time Estimate` - Issue estimate
 
 <!-- AUTO-GENERATED-CONTENT:START (TEXT_SECTION:id=license&src=../../README.md) -->
+
 ## License
 
 <br/>
 
 Licensed under the [MIT License](./LICENSE).
+
 <!-- AUTO-GENERATED-CONTENT:END -->

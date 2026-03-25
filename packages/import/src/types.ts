@@ -1,5 +1,17 @@
 export type IssuePriority = 0 | 1 | 2 | 3 | 4;
 
+/** A downloaded attachment to be uploaded to Linear. */
+export interface IssueAttachment {
+  /** Original Trello attachment URL (used to replace links in description) */
+  trelloUrl: string;
+  /** Display name */
+  name: string;
+  /** Raw file bytes */
+  data: Buffer;
+  /** MIME type */
+  mimeType: string;
+}
+
 /** Issue. */
 export interface Issue {
   /** Issue title */
@@ -30,6 +42,8 @@ export interface Issue {
   archived?: boolean;
   /** Issue estimate */
   estimate?: number;
+  /** Attachments to upload to Linear */
+  attachments?: IssueAttachment[];
 }
 
 /** Issue comment */
